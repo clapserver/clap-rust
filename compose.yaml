@@ -1,0 +1,77 @@
+# Clap : installation avec Docker ou Podman. Indiquez vos dossiers de vidéos sous « ffmpeg », puis :
+#   docker compose up -d        et ouvrez http://<adresse-de-la-machine>:8080
+# Les images de Clap sont publiques : elles se téléchargent toutes seules, sans compte.
+name: clap-rust
+
+x-commun: &commun
+  user: "1000:1000"   # le compte qui lit vos vidéos
+  pull_policy: always   # chaque démarrage prend la dernière version
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  # Le serveur : le site, les comptes, la base de données.
+  clap:
+    <<: *commun
+    image: ghcr.io/clapserver/clap-rust:latest
+    ports:
+      - "8080:8080"   # le site
+      - "8443:8443"   # HTTPS
+    environment:
+      TZ: "Europe/Paris"
+      CLAP_LANGUAGE: "fr-FR"
+      CLAP_LIBRARIES: "Films:/media/films:movies;Séries:/media/series:series"
+      CLAP_SANDBOX: /run/clap-sandbox/ffmpeg.sock
+      CLAP_WORK_DIR: /work
+    volumes_from: [ffmpeg]   # les mêmes vidéos que ci-dessous
+    volumes:
+      - clap-data:/data
+    tmpfs: ["/tmp:mode=1777,size=64m"]
+    depends_on:
+      ffmpeg: { condition: service_healthy }
+
+  # La conversion des vidéos, isolée : ni réseau, ni accès à vos comptes.
+  ffmpeg:
+    <<: *commun
+    image: ghcr.io/clapserver/clap-rust-ffmpeg:latest
+    container_name: clap-ffmpeg
+    network_mode: none
+    # Carte graphique (conseillée pour la 4K) : retirez le « # » des lignes de la vôtre.
+    # Intel / AMD (105 : le nombre donné par « stat -c %g /dev/dri/renderD128 ») :
+    # devices: ["/dev/dri:/dev/dri"]
+    # group_add: ["105"]
+    # NVIDIA (pilote et NVIDIA Container Toolkit) :
+    # deploy: { resources: { reservations: { devices: [{ driver: nvidia, count: all, capabilities: [gpu] }] } } }
+    volumes:
+      # Vos dossiers, en lecture seule (:ro).
+      - ${FILMS_DIR:-/chemin/vers/mes/films}:/media/films:ro
+      - ${SERIES_DIR:-/chemin/vers/mes/series}:/media/series:ro
+      - clap-work:/work
+      - clap-sandbox:/run/clap-sandbox
+    tmpfs: ["/tmp:mode=1777"]
+    pids_limit: 512
+    healthcheck: { test: ["CMD", "test", "-S", "/run/clap-sandbox/ffmpeg.sock"], interval: 5s, start_period: 30s }
+    depends_on:
+      droits: { condition: service_completed_successfully }
+
+  # Prépare les dossiers de Clap, puis s'arrête : « Exited (0) » est normal.
+  droits:
+    <<: *commun
+    image: ghcr.io/clapserver/clap-rust-ffmpeg:latest
+    container_name: clap-droits
+    user: "0:0"
+    restart: "no"
+    network_mode: none
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    entrypoint: ["chown", "-R", "1000:1000", "/data", "/work", "/run/clap-sandbox"]
+    volumes:
+      - clap-data:/data
+      - clap-work:/work
+      - clap-sandbox:/run/clap-sandbox
+
+volumes:
+  clap-data:
+  clap-work:
+  clap-sandbox:
